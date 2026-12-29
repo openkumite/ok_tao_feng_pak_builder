@@ -9,8 +9,8 @@ sound. The game runs as a Rust WebAssembly module inside OpenKumite, without a B
 
 ## Build and play
 
-Build `tao_feng.builder` (see Development) and add it in OpenKumite under **Game data → Pak builders** as a file. Then
-choose your disc: an ISO, or a ZIP or 7z of one, which needs 8 GB of free space for a while. The pak is about 700 MB, or
+Download `tao_feng.builder` from the [releases](https://github.com/openkumite/ok_tao_feng_pak_builder/releases) and add it
+in OpenKumite under **Game data → Pak builders** as a file. Then choose your disc: an ISO, or a ZIP or 7z of one, which needs 8 GB of free space for a while. The pak is about 700 MB, or
 440 MB without the music, and takes about a minute to make from an ISO.
 
 From source, with stable Rust and `sh`:
@@ -77,7 +77,7 @@ OPENKUMITE="/path/to/openkumite" sh check.sh
 ```
 
 - `CARGO_ARGS=--locked sh ../ok_pak_common/build_module.sh . out` makes `out/tao_feng.builder`, with
-  [ok_pak_common](https://github.com/openkumite/ok_pak_common) beside this folder.
+  [ok_pak_common](https://github.com/openkumite/ok_pak_common) beside this folder. A tag `vX.Y.Z` releases it.
 
 [MIT](LICENSE). Based on the [Budokai 3 builder](https://github.com/openkumite/ok_budokai3_pak_builder). Unofficial, not
 affiliated with the makers or publishers of Tao Feng: Fist of the Lotus. It belongs to its owners.
