@@ -196,6 +196,10 @@ fn effect(name: &str) -> bool {
 /// at last, a guard, a fall, a shout, pain, a scream, a broken arm and leg, and a healed one.
 const HEARD: [u32; 11] = [10013, 10015, 10017, 10032, 10025, 10061, 10083, 10110, 10293, 10294, 10295];
 
+/// Of the disc's common pictures, those of a hit and of a guard. Cross-fight draws them.
+const SPARKS: [&str; 6] =
+    ["corona_white_02", "spark02a", "explosiona_sparks", "blue_star_corona_02", "blue_sparks", "explosiona_cloud"];
+
 struct Make<'a> {
     game: &'a convert::Game,
     out: &'a dyn Vfs,
@@ -346,6 +350,12 @@ pub fn convert(disc: &Disc, job: &Job, out: &dyn Vfs, music: bool) -> Result<()>
     let title = game_files.pictures(&part(&init, "/introtitle.xpr"))?;
     make.picture(&title, "introtitle_background", "pictures/title.png")?;
     make.picture(&title, "introtitle_logo", "pictures/logo.png")?;
+    for file in ["/ptextures.xpr", "/corona_white_02.xpr"] {
+        let common = game_files.pictures(&part(&init, file))?;
+        for name in SPARKS.iter().filter(|n| common.contains_key(**n)) {
+            make.picture(&common, name, &format!("sparks/{name}.png"))?;
+        }
+    }
     let loads = game_files.pictures(&part(&sounds, "load.xpr"))?;
     let more = game_files.pictures(&part(&sounds, "load2.xpr"))?;
     let loads: Pictures = loads.into_iter().chain(more).collect();
