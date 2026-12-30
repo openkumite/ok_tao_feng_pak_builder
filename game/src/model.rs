@@ -1,10 +1,14 @@
 //! The converter's GLBs: fighters, posed on the CPU by four weighted joints a vertex, and arenas, drawn at rest. A
-//! fighter's looks and motions are in files of their own, their bones the same by name.
+//! fighter's looks and motions are in files of their own, their bones the same by name. The engine has one only after
+//! `upload`.
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec2, Vec3};
 use gltf::{Gltf, animation::util::ReadOutputs, material::AlphaMode};
 use kumite_sdk::scene::{self, Filter, Surface, Vertex};
-use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
+    sync::OnceLock,
+};
 
 #[derive(Clone, Copy)]
 struct Local {
@@ -21,26 +25,28 @@ enum Keys {
 
 struct Clip(Vec<(usize, Vec<f32>, Keys)>);
 
-struct Part {
-    mesh: u32,
-    node: usize,
-    /// Its texture whole, then by the stage of damage.
-    looks: [u32; 4],
-    surface: Surface,
-    indices: Vec<u32>,
-    skin: usize,
+pub struct Part {
+    pub node: usize,
+    /// Its picture whole, then by the stage of damage.
+    pub looks: [usize; 4],
+    pub surface: Surface,
+    pub indices: Vec<u32>,
+    pub skin: usize,
     /// Bind pose, and each vertex's joints and weights.
-    points: Vec<Vertex>,
-    joints: Vec<[(usize, f32); 4]>,
-    posed: Vec<Vertex>,
+    pub points: Vec<Vertex>,
+    pub joints: Vec<[(usize, f32); 4]>,
+    pub posed: Vec<Vertex>,
 }
 
 /// What breaks in an arena: where, the nodes of the whole one, and the node of the broken one.
 pub struct Break {
-    at: Vec2,
-    whole: Vec<usize>,
-    broken: usize,
+    pub at: Vec2,
+    pub whole: Vec<usize>,
+    pub broken: usize,
 }
+
+/// The files of the pak.
+pub type Read<'a> = &'a dyn Fn(&str) -> Result<Vec<u8>>;
 
 /// Its nodes, clips and what it shows. The clips are read as they are first used: a fighter has about 190.
 pub struct Model {
@@ -49,26 +55,30 @@ pub struct Model {
     blob: Vec<u8>,
     rest: Vec<Local>,
     order: Vec<(usize, Option<usize>)>,
-    skins: Vec<Vec<(usize, Mat4)>>,
+    /// The node of each joint, and from the bind pose to it.
+    pub skins: Vec<Vec<(usize, Mat4)>>,
     /// The motions' file, and the node here for each of its nodes.
     moves: Option<(Gltf, Vec<Option<usize>>)>,
     pub names: Vec<String>,
-    clips: HashMap<usize, (Clip, f32)>,
-    materials: Vec<u32>,
-    parts: Vec<Part>,
+    clips: Vec<OnceLock<(Clip, f32)>>,
+    pub pictures: Vec<(image::RgbaImage, Filter)>,
+    pub parts: Vec<Part>,
+    /// The engine's first number for it, and how many pictures it has there.
+    live: Option<(u32, u32)>,
     pub stage: usize,
     pub breaks: Vec<Break>,
     /// Nodes that are not shown.
-    hidden: HashSet<usize>,
+    pub hidden: HashSet<usize>,
 }
 
 impl Drop for Model {
     fn drop(&mut self) {
-        for p in &self.parts {
-            scene::mesh(p.mesh, 0, Surface::Scenery, false, &[], &[]);
+        let Some((base, pictures)) = self.live else { return };
+        for mesh in 0..self.parts.len() as u32 {
+            scene::mesh(base + mesh, 0, Surface::Scenery, false, &[], &[]);
         }
-        for &id in &self.materials {
-            scene::material(id, [0; 2], Filter::Smooth, &[]);
+        for picture in 0..pictures {
+            scene::material(base + picture, [0; 2], Filter::Smooth, &[]);
         }
     }
 }
@@ -78,13 +88,13 @@ const SLOT: u32 = 1000; // mesh and texture numbers of one model
 /// A stage of damage: texture name -> picture.
 pub type Damage = BTreeMap<String, String>;
 
-fn open(file: &str) -> Result<Gltf> {
-    Gltf::from_slice(&crate::read(file)?).with_context(|| file.to_owned())
+fn open(read: Read, file: &str) -> Result<Gltf> {
+    Gltf::from_slice(&read(file)?).with_context(|| file.to_owned())
 }
 
 impl Model {
-    fn new(file: &str) -> Result<Self> {
-        let glb = open(file)?;
+    fn new(read: Read, file: &str) -> Result<Self> {
+        let glb = open(read, file)?;
         let mut m = Self {
             file: file.to_owned(),
             blob: glb.blob.clone().context("no GLB data")?,
@@ -93,9 +103,10 @@ impl Model {
             skins: vec![],
             moves: None,
             names: vec![],
-            clips: HashMap::new(),
-            materials: vec![],
+            clips: vec![],
+            pictures: vec![],
             parts: vec![],
+            live: None,
             stage: 0,
             breaks: vec![],
             hidden: HashSet::new(),
@@ -104,19 +115,20 @@ impl Model {
         m.skeleton()?;
         Ok(m)
     }
-    pub fn fighter(file: &str, motions: &str, damage: &[Damage], slot: u32) -> Result<Self> {
-        let mut m = Self::new(file)?;
-        let moves = open(motions)?;
+    pub fn fighter(read: Read, file: &str, motions: &str, damage: &[Damage]) -> Result<Self> {
+        let mut m = Self::new(read, file)?;
+        let moves = open(read, motions)?;
         let nodes = moves.nodes().map(|n| m.node(n.name()?).ok()).collect();
         m.names = moves.animations().map(|a| a.name().unwrap_or_default().to_owned()).collect();
+        m.clips.resize_with(m.names.len(), OnceLock::new);
         m.moves = Some((moves, nodes));
-        m.surfaces(slot * SLOT, Mat4::IDENTITY, Some(damage))?;
+        m.surfaces(Mat4::IDENTITY, Some((damage, read)))?;
         Ok(m)
     }
     /// An arena, moved so that its middle is the origin.
-    pub fn arena(file: &str, middle: [f32; 3], slot: u32) -> Result<Self> {
-        let mut m = Self::new(file)?;
-        m.surfaces(slot * SLOT, Mat4::from_translation(-Vec3::from(middle)), None)?;
+    pub fn arena(read: Read, file: &str, middle: [f32; 3]) -> Result<Self> {
+        let mut m = Self::new(read, file)?;
+        m.surfaces(Mat4::from_translation(-Vec3::from(middle)), None)?;
         for node in m.glb.nodes() {
             #[derive(serde::Deserialize)]
             struct Extras {
@@ -133,6 +145,21 @@ impl Model {
         }
         Ok(m)
     }
+    /// Gives it to the engine, under the numbers of a slot.
+    pub fn upload(mut self, slot: u32) -> Result<Self> {
+        let base = slot * SLOT;
+        let pictures = std::mem::take(&mut self.pictures);
+        self.live = Some((base, pictures.len() as u32));
+        for (id, (png, filter)) in (base..).zip(&pictures) {
+            ensure!(scene::material(id, [png.width(), png.height()], *filter, png), "texture refused");
+        }
+        for (id, p) in (base..).zip(&self.parts) {
+            let look = base + p.looks[0] as u32;
+            let moves = !p.joints.is_empty();
+            ensure!(scene::mesh(id, look, p.surface, moves, &p.posed, &p.indices), "mesh refused");
+        }
+        Ok(self)
+    }
     /// Breaks what is this near; whether there was anything.
     pub fn smash(&mut self, at: Vec2, near: f32) -> bool {
         let (hit, rest): (Vec<Break>, _) =
@@ -146,10 +173,13 @@ impl Model {
     }
     /// Shows a stage of damage, 0 to 3.
     pub fn hurt(&mut self, stage: usize) -> Result<()> {
-        if self.stage != stage {
+        if self.stage != stage
+            && let Some((base, _)) = self.live
+        {
             self.stage = stage;
-            for p in &self.parts {
-                let shown = scene::mesh(p.mesh, p.looks[stage], p.surface, true, &p.posed, &p.indices);
+            for (id, p) in (base..).zip(&self.parts) {
+                let look = base + p.looks[stage] as u32;
+                let shown = scene::mesh(id, look, p.surface, true, &p.posed, &p.indices);
                 ensure!(shown, "mesh refused");
             }
         }
@@ -179,13 +209,7 @@ impl Model {
         Ok(())
     }
 
-    fn texture(&mut self, id: u32, png: &image::RgbaImage, filter: Filter) -> Result<()> {
-        ensure!(scene::material(id, [png.width(), png.height()], filter, png), "texture refused");
-        self.materials.push(id);
-        Ok(())
-    }
-
-    fn surfaces(&mut self, base: u32, place: Mat4, damage: Option<&[Damage]>) -> Result<()> {
+    fn surfaces(&mut self, place: Mat4, damage: Option<(&[Damage], Read)>) -> Result<()> {
         let moves = damage.is_some();
         let world = self.places(place, &self.rest);
         let mut textures = HashMap::new();
@@ -202,7 +226,7 @@ impl Model {
                 // the alpha of a body's opaque texture is its shine
                 let filter = if opaque && moves { Filter::Gloss } else { Filter::Smooth };
                 if let Entry::Vacant(new) = textures.entry(key) {
-                    let id = base + self.materials.len() as u32;
+                    let id = self.pictures.len();
                     let mut png = match picture.map(|p| p.source()) {
                         Some(gltf::image::Source::View { view, .. }) => crate::png(
                             blob.get(view.offset()..view.offset() + view.length()).context("texture range")?,
@@ -212,13 +236,13 @@ impl Model {
                     if opaque && !moves {
                         png.pixels_mut().for_each(|p| p.0[3] = 255);
                     }
-                    self.texture(id, &png, filter)?;
+                    self.pictures.push((png, filter));
                     let mut looks = [id; 4];
-                    for (stage, files) in damage.unwrap_or_default().iter().enumerate().take(3) {
+                    for (stage, files) in damage.iter().flat_map(|d| d.0).enumerate().take(3) {
                         looks[stage + 1] = looks[stage];
-                        if let Some(file) = look.name().and_then(|n| files.get(n)) {
-                            looks[stage + 1] = base + self.materials.len() as u32;
-                            self.texture(looks[stage + 1], &crate::png(&crate::read(file)?)?, filter)?;
+                        if let Some((file, d)) = look.name().and_then(|n| files.get(n)).zip(damage) {
+                            looks[stage + 1] = self.pictures.len();
+                            self.pictures.push((crate::png(&d.1(file)?)?, filter));
                         }
                     }
                     new.insert(looks);
@@ -277,9 +301,8 @@ impl Model {
                 }
                 let indices: Vec<u32> = read.read_indices().context("no triangles")?.into_u32().collect();
                 let looks = textures[&key];
-                let (mesh, node) = (base + self.parts.len() as u32, node.index());
-                let mut part =
-                    Part { mesh, node, looks, surface, indices, skin, posed: points.clone(), points, joints };
+                let node = node.index();
+                let mut part = Part { node, looks, surface, indices, skin, posed: points.clone(), points, joints };
                 if part.joints.is_empty() {
                     for v in &mut part.posed {
                         v.pos = world[node].transform_point3(v.pos.into()).into();
@@ -287,7 +310,6 @@ impl Model {
                 } else {
                     part.pose(&self.skins, &world);
                 }
-                ensure!(scene::mesh(mesh, looks[0], surface, moves, &part.posed, &part.indices), "mesh refused");
                 self.parts.push(part);
                 self.blob = blob;
             }
@@ -297,7 +319,8 @@ impl Model {
     }
 
     pub fn meshes(&self) -> impl Iterator<Item = u32> + '_ {
-        self.parts.iter().filter(|p| !self.hidden.contains(&p.node)).map(|p| p.mesh)
+        let base = self.live.map_or(0, |l| l.0);
+        (base..).zip(&self.parts).filter(|(_, p)| !self.hidden.contains(&p.node)).map(|(id, _)| id)
     }
 
     pub fn node(&self, bone: &str) -> Result<usize> {
@@ -309,8 +332,9 @@ impl Model {
         self.names.iter().position(|n| n == name).with_context(|| format!("no motion {name} in {}", self.file))
     }
 
-    fn clip(&mut self, i: usize) -> Result<&(Clip, f32)> {
-        if !self.clips.contains_key(&i) {
+    fn clip(&self, i: usize) -> Result<&(Clip, f32)> {
+        let cell = self.clips.get(i).context("no such clip")?;
+        if cell.get().is_none() {
             let (glb, nodes) = self.moves.as_ref().context("no motions")?;
             let clip = glb.animations().nth(i).context("no such clip")?;
             let (mut tracks, mut secs) = (vec![], 0f32);
@@ -332,12 +356,12 @@ impl Model {
                     tracks.push((node, times, keys));
                 }
             }
-            self.clips.insert(i, (Clip(tracks), secs));
+            let _ = cell.set((Clip(tracks), secs));
         }
-        self.clips.get(&i).context("no such clip")
+        cell.get().context("no such clip")
     }
 
-    pub fn secs(&mut self, clip: usize) -> Result<f32> {
+    pub fn secs(&self, clip: usize) -> Result<f32> {
         Ok(self.clip(clip)?.1)
     }
 
@@ -350,8 +374,21 @@ impl Model {
         world
     }
 
+    /// Every node's place, its parent and its name, as it stands in the file.
+    pub fn rest_world(&self) -> Vec<Mat4> {
+        self.places(Mat4::IDENTITY, &self.rest)
+    }
+    pub fn parents(&self) -> Vec<Option<usize>> {
+        let mut parents = vec![None; self.rest.len()];
+        self.order.iter().for_each(|(i, parent)| parents[*i] = *parent);
+        parents
+    }
+    pub fn node_names(&self) -> Vec<String> {
+        self.glb.nodes().map(|n| n.name().unwrap_or_default().to_owned()).collect()
+    }
+
     /// Every node's place with a clip at this time, the hip kept over `place`.
-    pub fn world(&mut self, place: Mat4, clip: usize, time: f32) -> Result<Vec<Mat4>> {
+    pub fn world(&self, place: Mat4, clip: usize, time: f32) -> Result<Vec<Mat4>> {
         let mut local = self.rest.clone();
         for (node, times, keys) in &self.clip(clip)?.0.0 {
             let (i, j, f) = between(times, time);
@@ -363,7 +400,7 @@ impl Model {
         Ok(self.places(place, &local))
     }
     /// Where the hip is over the floor then: only the throws' motions go anywhere.
-    pub fn root(&mut self, clip: usize, time: f32) -> Result<Vec2> {
+    pub fn root(&self, clip: usize, time: f32) -> Result<Vec2> {
         let moved = self.clip(clip)?.0.0.iter().find_map(|(_, times, keys)| match keys {
             Keys::Move(k) => Some((times, k)),
             Keys::Turn(_) => None,
@@ -375,12 +412,23 @@ impl Model {
     }
 
     pub fn show(&mut self, world: &[Mat4]) -> Result<()> {
-        for p in &mut self.parts {
+        let base = self.live.map_or(0, |l| l.0);
+        for (id, p) in (base..).zip(&mut self.parts) {
             p.pose(&self.skins, world);
-            ensure!(scene::mesh_move(p.mesh, &p.posed), "cannot pose {}", self.file);
+            ensure!(scene::mesh_move(id, &p.posed), "cannot pose {}", self.file);
         }
         Ok(())
     }
+}
+
+/// All triangles of a mesh, corner after corner.
+pub fn corners(read: Read, file: &str) -> Result<Vec<Vertex>> {
+    let mut m = Model::new(read, file)?;
+    m.surfaces(Mat4::IDENTITY, None)?;
+    m.parts
+        .iter()
+        .flat_map(|p| p.indices.iter().map(|i| p.posed.get(*i as usize).copied().context("broken mesh")))
+        .collect()
 }
 
 /// The keys around a time, and how far it is from the first to the second.

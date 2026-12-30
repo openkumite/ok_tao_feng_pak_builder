@@ -2,15 +2,18 @@
 mod room;
 
 use anyhow::{Context, Result, ensure};
+use ok_converter_common::disc::Disc;
 use ok_converter_common::io::Vfs;
 use ok_converter_common::psx::flac;
 use ok_pak_common::builder::{Game, Input, InputKind, Job, Out, Pak, PakBuilder, Part, Sources};
 use ok_tao_feng_converter::convert::{self, ARENAS, Pictures, stem};
+use ok_tao_feng_converter::cues::Cues;
 use ok_tao_feng_converter::disc::Wad;
 use ok_tao_feng_converter::motion::{self, Motion};
 use ok_tao_feng_converter::moves::Moves;
 use ok_tao_feng_converter::{sound, xpr};
 use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 const LOGIC: &[u8] = include_bytes!("../logic/tao_feng.wasm");
 const MUSIC: &str = "music";
@@ -35,7 +38,17 @@ pub const GAME: Game = Game {
 };
 
 /// The scripts the game plays, by the disc's names.
-const SCRIPTS: [&str; 52] = [
+const SCRIPTS: [&str; 110] = [
+    "LimbDamageWalkFwd",
+    "RunJumpContinue",
+    "WallAttack",
+    "PushAwayToBack",
+    "LungeBack",
+    "ChiAttack3Land",
+    "StandLimbDamage",
+    "FallBackLimbDamage",
+    "Deflect1",
+    "HitUpInAirToFront",
     "Stand",
     "Run",
     "SideStepLeft",
@@ -88,13 +101,61 @@ const SCRIPTS: [&str; 52] = [
     "Throw1",
     "Throw2",
     "Throw3",
+    "CrouchKick",
+    "AlternatePunch2",
+    "AlternateKick1",
+    "AlternateKick2",
+    "AlternateStance1",
+    "AlternateStance2",
+    "GotoStance1",
+    "GotoStance2",
+    "JabLeftMiniCombo1",
+    "JabRightMiniCombo1",
+    "KickLeftMiniCombo1",
+    "KickRightMiniCombo1",
+    "JumpUp",
+    "JumpUpFwd",
+    "JumpUpBwd",
+    "JumpUpStay",
+    "Land",
+    "AirPunch1",
+    "AirKick1",
+    "AirPunch1Land",
+    "AirKick1Land",
+    "RunJump",
+    "RunJumpLand",
+    "RunJumpPunch",
+    "RunJumpPunchLand",
+    "RunJumpKick",
+    "RunJumpKickLand",
+    "StartCrouch",
+    "StopCrouch",
+    "JustCrouch",
+    "CrouchWalkTowards",
+    "CrouchWalkAway",
+    "GetupAttackBack",
+    "GetupAttackFront",
+    "GroundAttackPunch",
+    "GroundAttackKick",
+    "HittoJuggleToBack",
+    "HitUpInAirToBack",
+    "LandOnBack",
+    "Stun",
+    "Stumble",
+    "DamageCrouch",
+    "FallStomach",
+    "GroundHitReactBack",
+    "GroundHitReactFront",
+    "Taunt2",
+    "ChiCounter",
+    "Lunge",
 ];
 
 /// The arenas' songs by their files' names, and their loading pictures.
 const SONGS: [(&str, &str, &str); ARENAS.len()] = [
     ("pi_z01", "dmpier", "pi01load"),
     ("pi_z02", "fighterxtwelve", "pi02load"),
-    ("mc_z01", "dm_fightsongx01_new", "mc01load"),
+    ("mc_z01", "dm_anarctic_dig", "mc01load"),
     ("mc_z03", "streetalt", "mc02load"),
     ("mu_z01", "museumloc1", "mu01load"),
     ("mu_z02", "museumloc2", "mu02load"),
@@ -131,9 +192,14 @@ fn effect(name: &str) -> bool {
     hits.contains(&end) || ["nafight", "chi_fp_firefoot", "cursorselect", "cursorright"].contains(&name)
 }
 
+/// What is heard besides the events of a fighter's own scripts, by the disc's numbers: hands that hit a head, a body and
+/// at last, a guard, a fall, a shout, pain, a scream, a broken arm and leg, and a healed one.
+const HEARD: [u32; 11] = [10013, 10015, 10017, 10032, 10025, 10061, 10083, 10110, 10293, 10294, 10295];
+
 struct Make<'a> {
     game: &'a convert::Game,
     out: &'a dyn Vfs,
+    cues: Cues,
 }
 
 impl Make<'_> {
@@ -170,6 +236,10 @@ impl Make<'_> {
         let motions = format!("fighters/{code}.glb");
         self.out.write(&motions, &convert::motions(&skeleton.context("no model")?, &all))?;
         let scripts: Map<_, _> = SCRIPTS.iter().map(|s| ((*s).to_owned(), json!(m.steps(code, s)))).collect();
+        let called = scripts.values().filter_map(Value::as_array).flatten();
+        let events = called.filter_map(|s| s["cue"].as_u64()).map(|e| e as u32).chain(HEARD).collect::<BTreeSet<_>>();
+        let cues = events.into_iter().map(|e| (e.to_string(), self.cues.choices(code, e)));
+        let cues: BTreeMap<_, _> = cues.filter(|c| !c.1.is_empty()).collect();
         let gap = |k| {
             let script = m.scripts.get(&format!("scr{}Throw{k}", code.to_ascii_uppercase()))?;
             Some(motion::throw(script)?.2 as f32 / 1000.)
@@ -179,7 +249,34 @@ impl Make<'_> {
             self.picture(loads, &format!("{code}load{end}"), &format!("pictures/{code}_{side}.png"))?;
         }
         Ok(json!({"id": code, "name": name, "models": models, "motions": motions, "scripts": scripts, "gaps": gaps,
-            "called": format!("sfx/{}.flac", voice(code, long).0), "shouts": {}}))
+            "called": format!("sfx/{}.flac", voice(code, long).0), "shouts": {},
+            "cues": cues, "chi": self.chi(code)?}))
+    }
+
+    /// The meshes and pictures of the chi attacks, by the disc's names.
+    fn chi(&self, code: &str) -> Result<Value> {
+        // Zhao Yen does what Exile does, and has no pictures of their own
+        let name = format!("media/{}chi.jwad", if code == "zy" { "ex" } else { code });
+        let wad = self.game.disc.wad(&name)?;
+        let (mut meshes, mut pictures) = (Map::new(), Map::new());
+        for (path, e) in &wad {
+            let data = || self.game.disc.unpack(e).with_context(|| path.clone());
+            let corners = match path.rsplit('.').next() {
+                Some("act") => convert::act(&data()?)?.0,
+                Some("bst") => convert::bst(&data()?)?,
+                _ => continue,
+            };
+            let file = format!("chi/{code}/{}.glb", stem(path));
+            self.out.write(&file, &convert::effect(Some(&corners), stem(path), None, json!({}))?.0)?;
+            meshes.insert(stem(path).to_owned(), json!(file));
+        }
+        let all = self.game.pictures(&wad)?;
+        for name in all.keys() {
+            let file = format!("chi/{code}/{name}.png");
+            self.picture(&all, name, &file)?;
+            pictures.insert(name.clone(), json!(file));
+        }
+        Ok(json!({"meshes": meshes, "pictures": pictures}))
     }
 
     fn arena(&self, id: &str, name: &str, loads: &Pictures) -> Result<Value> {
@@ -194,7 +291,8 @@ impl Make<'_> {
         };
         // the converter mirrors x
         let start = [-start("STARTPOSX")?, start("STARTPOSY")?, start("STARTPOSZ")?];
-        let room = room::measure(&room::solid(&arena), start).with_context(|| format!("no floor in {id}"))?;
+        let solid = room::solid(&self.game.find(&wad, ".bsp")?)?;
+        let room = room::roomy(&solid, &room::shown(&arena), start).with_context(|| format!("no floor in {id}"))?;
         let (_, song, load) = SONGS.iter().find(|s| s.0 == id).context("no loading picture")?;
         let picture = format!("pictures/{id}.png");
         self.picture(loads, load, &picture)?;
@@ -224,67 +322,83 @@ impl PakBuilder for TaoFeng {
         ensure!(game == GAME.id, "no game {game}");
         job.go()?;
         let disc = job.disc(from, game)?;
-        let game_files = convert::Game::open(disc.data()?)?;
         let music = !from.get(game).is_some_and(|s| s.skip.iter().any(|p| p == MUSIC));
         let pak = Pak::new(&GAME, LOGIC, job, out)?;
-        let make = Make { game: &game_files, out: &pak };
-        let step = |text: &str| {
-            (job.log)(&format!("[tao_feng] {text}"));
-            job.go()
-        };
-        let init = game_files.disc.wad("media/lang/english/init.jwad")?;
-        let sounds = game_files.disc.wad("media/lang/english/sounds.jwad")?;
-        let part = |wad: &Wad, end: &str| -> Wad {
-            wad.iter().filter(|(p, _)| p.ends_with(end)).map(|(p, e)| (p.clone(), *e)).collect()
-        };
-        step("Pictures")?;
-        let title = game_files.pictures(&part(&init, "/introtitle.xpr"))?;
-        make.picture(&title, "introtitle_background", "pictures/title.png")?;
-        make.picture(&title, "introtitle_logo", "pictures/logo.png")?;
-        let loads = game_files.pictures(&part(&sounds, "load.xpr"))?;
-        let more = game_files.pictures(&part(&sounds, "load2.xpr"))?;
-        let loads: Pictures = loads.into_iter().chain(more).collect();
-        let mut cast = vec![];
-        for f in convert::FIGHTERS {
-            step(f.1)?;
-            cast.push(make.fighter(f, &loads).with_context(|| f.1)?);
-        }
-        let mut arenas = vec![];
-        for (id, name) in ARENAS {
-            step(name)?;
-            arenas.push(make.arena(id, name, &loads).with_context(|| name)?);
-        }
-        step("Sounds")?;
-        let said: Vec<_> = convert::FIGHTERS.iter().map(|f| voice(f.0, f.2)).collect();
-        for path in sounds.keys().filter(|p| p.ends_with(".wav")) {
-            let name = stem(path);
-            let who = said.iter().position(|v| path.contains(&format!("/character/{}/", v.1)));
-            if let Some((who, kind)) = who.zip(shout(name)) {
-                let list = &mut cast[who]["shouts"][kind];
-                let k = list.as_array().map_or(0, Vec::len);
-                let file = format!("shouts/{}/{kind}{k}.flac", convert::FIGHTERS[who].0);
-                make.sound(&sounds, path, &file)?;
-                list.as_array_mut().map(|l| l.push(json!(file))).unwrap_or_else(|| *list = json!([file]));
-            } else if effect(name) || said.iter().any(|v| v.0 == name) {
-                make.sound(&sounds, path, &format!("sfx/{name}.flac"))?;
-            }
-        }
-        if music {
-            step("Music")?;
-            for name in [MENU_SONG].into_iter().chain(SONGS.map(|s| s.1)) {
-                let end = format!("/{name}.wav");
-                let of = |wad: &Wad| wad.keys().find(|p| p.ends_with(&end)).cloned();
-                let file = format!("music/{name}.flac");
-                match of(&sounds) {
-                    Some(path) => make.sound(&sounds, &path, &file)?,
-                    None => make.sound(&init, &of(&init).with_context(|| format!("no song {name}"))?, &file)?,
-                }
-            }
-        }
-        let index = json!({"format": 1, "fighters": cast, "arenas": arenas});
-        pak.write("index.json", index.to_string().as_bytes())?;
+        convert(&disc, job, &pak, music)?;
         pak.finish()
     }
+}
+
+/// Everything the game reads, from its disc.
+pub fn convert(disc: &Disc, job: &Job, out: &dyn Vfs, music: bool) -> Result<()> {
+    let game_files = convert::Game::open(disc.data()?)?;
+    let make = Make { game: &game_files, out, cues: Cues::read(&game_files.disc)? };
+    let step = |text: &str| {
+        (job.log)(&format!("[tao_feng] {text}"));
+        job.go()
+    };
+    let init = game_files.disc.wad("media/lang/english/init.jwad")?;
+    let sounds = game_files.disc.wad("media/lang/english/sounds.jwad")?;
+    let part = |wad: &Wad, end: &str| -> Wad {
+        wad.iter().filter(|(p, _)| p.ends_with(end)).map(|(p, e)| (p.clone(), *e)).collect()
+    };
+    step("Pictures")?;
+    let title = game_files.pictures(&part(&init, "/introtitle.xpr"))?;
+    make.picture(&title, "introtitle_background", "pictures/title.png")?;
+    make.picture(&title, "introtitle_logo", "pictures/logo.png")?;
+    let loads = game_files.pictures(&part(&sounds, "load.xpr"))?;
+    let more = game_files.pictures(&part(&sounds, "load2.xpr"))?;
+    let loads: Pictures = loads.into_iter().chain(more).collect();
+    let mut cast = vec![];
+    for f in convert::FIGHTERS {
+        step(f.1)?;
+        cast.push(make.fighter(f, &loads).with_context(|| f.1)?);
+    }
+    let mut arenas = vec![];
+    for (id, name) in ARENAS {
+        step(name)?;
+        arenas.push(make.arena(id, name, &loads).with_context(|| name)?);
+    }
+    step("Sounds")?;
+    let cues = cast.iter().filter_map(|f| f["cues"].as_object()).flat_map(Map::values);
+    let files = cues.filter_map(Value::as_array).flatten().filter_map(Value::as_array).flatten();
+    let heard: BTreeSet<String> = files.filter_map(Value::as_str).map(str::to_owned).collect();
+    for file in &heard {
+        let end = format!("/{file}");
+        let path = sounds.keys().find(|p| p.ends_with(&end));
+        // (a few of the table's are not on the disc)
+        if let Some(path) = path {
+            make.sound(&sounds, path, &format!("cues/{}.flac", stem(file)))?;
+        }
+    }
+    let said: Vec<_> = convert::FIGHTERS.iter().map(|f| voice(f.0, f.2)).collect();
+    for path in sounds.keys().filter(|p| p.ends_with(".wav")) {
+        let name = stem(path);
+        let who = said.iter().position(|v| path.contains(&format!("/character/{}/", v.1)));
+        if let Some((who, kind)) = who.zip(shout(name)) {
+            let list = &mut cast[who]["shouts"][kind];
+            let k = list.as_array().map_or(0, Vec::len);
+            let file = format!("shouts/{}/{kind}{k}.flac", convert::FIGHTERS[who].0);
+            make.sound(&sounds, path, &file)?;
+            list.as_array_mut().map(|l| l.push(json!(file))).unwrap_or_else(|| *list = json!([file]));
+        } else if effect(name) || said.iter().any(|v| v.0 == name) {
+            make.sound(&sounds, path, &format!("sfx/{name}.flac"))?;
+        }
+    }
+    if music {
+        step("Music")?;
+        for name in [MENU_SONG].into_iter().chain(SONGS.map(|s| s.1)) {
+            let end = format!("/{name}.wav");
+            let of = |wad: &Wad| wad.keys().find(|p| p.ends_with(&end)).cloned();
+            let file = format!("music/{name}.flac");
+            match of(&sounds) {
+                Some(path) => make.sound(&sounds, &path, &file)?,
+                None => make.sound(&init, &of(&init).with_context(|| format!("no song {name}"))?, &file)?,
+            }
+        }
+    }
+    let index = json!({"format": 1, "fighters": cast, "arenas": arenas});
+    out.write("index.json", index.to_string().as_bytes())
 }
 
 #[cfg(test)]

@@ -55,8 +55,7 @@ three throws of each fighter on each other one, reactions, falls and chi motions
 - Where a blow lands, and how high, is measured on its motion. Its height decides which guard holds.
 - The buttons, health, chi, damage of a throw (all three alike) and the computer's play.
 - The light of a chi attack is a plain ball, the same for everyone.
-- How far one can walk is measured on the arena's models, since its collision file is not decoded. One can walk through
-  thin posts. Fighters do not hit walls.
+- How far one can walk is measured on the disc's collision. One can walk through thin posts. Fighters do not hit walls.
 - How fast one walks, and which sounds go with what.
 
 Missing: jumps and air fights, damage to single limbs, the second stances, attacks off walls and poles, deflecting,
@@ -66,8 +65,11 @@ settings, saves and online play.
 ## Development
 
 - `src/lib.rs` is the builder, as a command line and as OpenKumite's module. `src/room.rs` measures the arenas.
-- `game/src/`: `model.rs` reads the GLBs, `moves.rs` plays the scripts through, `fight.rs` has the rules, `cpu.rs` the
+- `game/src/`: `model.rs` reads the GLBs, `moves.rs` plays the scripts through, `fight/mod.rs` has the rules, `cpu.rs` the
   computer's pad, `view.rs` the camera, `ui.rs` the screens.
+- `game/src/fight/guest.rs` is a fighter for [Cross-fight](https://github.com/openkumite/ok_crossfight_pak_builder), with
+  the chi attacks of `chi.rs`, throws, both stances, wall attacks, jumps and limb damage. Its test plays every fighter
+  with `OK_TAO_FENG_ASSETS` naming the folder of an unpacked pak's `assets`.
 - `sh check.sh` runs formatting, Clippy and the tests. These variables add a build with and without music, every fighter
   and clip, a match in every arena, and pictures from the engine:
 

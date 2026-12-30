@@ -49,7 +49,7 @@ impl View {
         let entry = &mut self.fighters[side];
         if entry.as_ref().is_none_or(|m| m.file != look.file) {
             *entry = None; // first: its meshes leave the engine
-            *entry = Some(Model::fighter(&look.file, &f.motions, &look.damage, 1 + side as u32)?);
+            *entry = Some(Model::fighter(&crate::read, &look.file, &f.motions, &look.damage)?.upload(1 + side as u32)?);
         }
         (self.last, self.camera) = (Default::default(), None);
         entry.as_mut().context("no fighter")?.hurt(0)
@@ -57,7 +57,7 @@ impl View {
     pub fn stage(&mut self, arena: &Arena) -> Result<()> {
         // Read again for each match: the last one may have broken things.
         self.arena = None;
-        self.arena = Some(Model::arena(&arena.file, arena.middle, 0)?);
+        self.arena = Some(Model::arena(&crate::read, &arena.file, arena.middle)?.upload(0)?);
         self.sight.clone_from(&arena.sight);
         Ok(())
     }

@@ -19,7 +19,15 @@ pub enum Step {
     Blow,
     Hit(f32),
     Limb(String, bool),
-    Swish,
+    /// The strength where it is guarded.
+    Guarded(f32),
+    /// Off the floor, and the pull back to it.
+    Rise(f32),
+    Pull(f32),
+    /// A stage of what is seen of a chi attack.
+    Chi(u32),
+    /// A sound, by the disc's number of the event.
+    Cue(u32),
     Next,
 }
 
@@ -32,6 +40,8 @@ pub struct Blow {
     pub reach: f32,
     pub height: f32,
     pub power: f32,
+    /// Its strength where it is guarded.
+    pub guarded: f32,
     pub fells: bool,
     pub foot: bool,
     pub left: bool,
@@ -48,8 +58,15 @@ pub struct Motion {
     /// Where a chain ends unless its button was pressed again.
     pub nexts: Vec<u32>,
     pub swishes: Vec<u32>,
+    /// What is heard and when, by the disc's numbers.
+    pub cues: Vec<(u32, u32)>,
+    /// When it leaves the floor and at how many metres a second, and when it is pulled back and how much.
+    pub rises: Vec<(u32, f32)>,
+    pub pulls: Vec<(u32, f32)>,
     /// When its first blow begins: a chi attack leaves the hands.
     pub release: Option<u32>,
+    /// What is seen of a chi attack: when each of its stages begins, by the disc's numbers.
+    pub stages: Vec<(u32, u32)>,
     /// How a fall ends: the face up, and the way from the hip to the head.
     pub lies: (bool, f32),
 }
@@ -138,7 +155,7 @@ const STRIKES: [[&str; 4]; 4] = [
 ];
 
 pub struct Player<'a> {
-    m: &'a mut Model,
+    m: &'a Model,
     out: Motion,
     clip: Option<usize>,
     ms: f32,
@@ -148,7 +165,7 @@ pub struct Player<'a> {
 }
 
 impl<'a> Player<'a> {
-    pub fn new(m: &'a mut Model) -> Self {
+    pub fn new(m: &'a Model) -> Self {
         Self { m, out: Motion::default(), clip: None, ms: 0., slides: [None; 2], at: Vec2::ZERO }
     }
     fn now(&self) -> u32 {
@@ -226,7 +243,16 @@ impl<'a> Player<'a> {
                     (b.limb, b.fells) = (limb.clone(), *fells);
                 }
             }
-            Step::Swish => self.out.swishes.push(now),
+            Step::Guarded(power) => blows.iter_mut().rev().take(1).for_each(|b| b.guarded = *power),
+            Step::Rise(v) => self.out.rises.push((now, *v / 1000.)),
+            Step::Pull(v) => self.out.pulls.push((now, *v / 1000.)),
+            Step::Chi(stage) => self.out.stages.push((now, *stage)),
+            Step::Cue(event) => {
+                if (10003..10005).contains(event) {
+                    self.out.swishes.push(now);
+                }
+                self.out.cues.push((now, *event));
+            }
             Step::Next => self.out.nexts.push(now),
         }
         Ok(())
@@ -261,21 +287,32 @@ impl<'a> Player<'a> {
             let after = blows.iter().map(|b| b.from).filter(|f| *f > from + 2);
             let end = after.chain(self.out.nexts.iter().copied().filter(|n| *n > from + 2)).min();
             // Where the script names no limb it is the one that goes farthest; no strength means the last one's.
-            let named = LIMBS.iter().filter(|l| blows[i].limb.is_empty() || blows[i].limb == **l);
-            let limbs: Vec<_> = named.filter_map(|l| Some((*l, self.m.node(l).ok()?))).collect(); // one has swords
+            let find = |named: &str| -> Vec<_> {
+                let named = LIMBS.iter().filter(|l| named.is_empty() || named == **l);
+                named.filter_map(|l| Some((*l, self.m.node(l).ok()?))).collect() // one has swords
+            };
             power = if blows[i].power > 0. { blows[i].power } else { power };
             let mut best = Blow { power, reach: f32::MIN, ..blows[i].clone() };
+            let mut limbs = find(&blows[i].limb);
             // Nothing lands at once, though a few scripts begin with the arm out.
             let first = from.max(6).min(self.now() - 1);
-            for tick in first..end.unwrap_or(self.now()).max(first + 1) {
-                let (clip, secs) = self.out.frame(tick);
-                let world = self.m.world(Mat4::IDENTITY, clip, secs)?;
-                for (name, limb) in &limbs {
-                    let (reach, height) = ((world[*limb].w_axis - world[hip].w_axis).z, world[*limb].w_axis.y);
-                    if reach > best.reach {
-                        best = Blow { tick, reach, height, limb: (*name).into(), ..best };
+            loop {
+                for tick in first..end.unwrap_or(self.now()).max(first + 1) {
+                    let (clip, secs) = self.out.frame(tick);
+                    let world = self.m.world(Mat4::IDENTITY, clip, secs)?;
+                    for (name, limb) in &limbs {
+                        let (reach, height) = ((world[*limb].w_axis - world[hip].w_axis).z, world[*limb].w_axis.y);
+                        if reach > best.reach {
+                            best = Blow { tick, reach, height, limb: (*name).into(), ..best };
+                        }
                     }
                 }
+                // One sweep names the foot that stands.
+                if best.reach > 0.3 || best.limb != "R_Ankle" {
+                    break;
+                }
+                limbs = find("L_Ankle");
+                best = Blow { reach: f32::MIN, ..best };
             }
             (best.foot, best.left) = (best.limb.contains("Ankle"), best.limb.starts_with('L'));
             ensure!(!best.limb.is_empty(), "a blow by {}", blows[i].limb);
@@ -300,9 +337,9 @@ impl<'a> Player<'a> {
 
 impl Kit {
     /// `foe` is the other's code: each pair has its own throws.
-    pub fn new(m: &mut Model, f: &Fighter, foe_model: &mut Model, foe: &Fighter) -> Result<Self> {
+    pub fn new(m: &Model, f: &Fighter, foe_model: &Model, foe: &Fighter) -> Result<Self> {
         let steps = |name: &str| f.scripts.get(name).with_context(|| format!("{} has no {name}", f.name));
-        let mut play = |name: &str| -> Result<Motion> {
+        let play = |name: &str| -> Result<Motion> {
             Player::new(m).play(steps(name)?).with_context(|| format!("{}: {name}", f.name))
         };
         let stand = play("Stand")?;
@@ -338,7 +375,7 @@ impl Kit {
         }
         let [left, right] = [play("SideStepLeft")?, play("SideStepRight")?];
         // walks and runs go round their whole clip; how fast one walks is not found in the scripts
-        let mut round = |name: &str, speed: f32, ahead: f32| -> Result<Motion> {
+        let round = |name: &str, speed: f32, ahead: f32| -> Result<Motion> {
             let clip = steps(name)?.iter().find_map(|s| if let Step::Play(c, _) = s { Some(*c) } else { None });
             let clip = clip.with_context(|| format!("{}: {name} plays nothing", f.name))?;
             let secs = m.secs(clip)?;
@@ -375,8 +412,18 @@ impl Kit {
     }
 }
 
+/// Steps that go on with the clip where these left it.
+pub fn after(m: &Model, before: &[Step], steps: &[Step]) -> Result<Motion> {
+    let mut p = Player::new(m);
+    for step in before {
+        p.step(step)?;
+    }
+    (p.out, p.slides, p.at) = (Motion::default(), [None; 2], Vec2::ZERO);
+    p.play(steps)
+}
+
 /// The other half of a throw, at the thrower's times, then to its end.
-fn thrown(m: &mut Model, clip: usize, throw: &Motion) -> Result<Motion> {
+fn thrown(m: &Model, clip: usize, throw: &Motion) -> Result<Motion> {
     let end = m.secs(clip)? * 1000.;
     let mut p = Player::new(m);
     p.clip = Some(clip);

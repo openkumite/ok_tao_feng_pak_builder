@@ -1,4 +1,6 @@
 //! The fight, 60 ticks a second: made of the disc's scripts, with rules of this pak's own.
+pub mod guest;
+
 use crate::moves::{Blow, Kit, Level, Motion};
 use glam::Vec2;
 use kumite_sdk::button::{DOWN, LEFT, RIGHT, UP};

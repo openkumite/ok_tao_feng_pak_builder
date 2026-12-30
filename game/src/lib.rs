@@ -1,7 +1,9 @@
 //! Tao Feng: Fist of the Lotus for OpenKumite: local fights with the player's own converted disc.
+#![cfg_attr(not(feature = "game"), allow(dead_code))] // another pak takes only a part of it
+mod chi;
 mod cpu;
-mod fight;
-mod model;
+pub mod fight;
+pub mod model;
 mod moves;
 mod ui;
 mod view;
@@ -23,18 +25,25 @@ const MENU_SONG: &str = "dm_fightsongx02";
 const PAUSE: [&str; 3] = ["RESUME", "SELECT FIGHTERS", "TITLE"];
 
 #[derive(Deserialize)]
-struct Index {
+pub struct Index {
     format: u32,
-    fighters: Vec<Fighter>,
-    arenas: Vec<Arena>,
+    pub fighters: Vec<Fighter>,
+    pub arenas: Vec<Arena>,
+}
+impl Index {
+    pub fn parse(file: &[u8]) -> Result<Self> {
+        let index: Self = serde_json::from_slice(file)?;
+        ensure!(index.format == 1 && index.fighters.len() > 1 && !index.arenas.is_empty(), "build this pak again");
+        Ok(index)
+    }
 }
 #[derive(Deserialize)]
-struct Fighter {
-    id: String,
-    name: String,
-    models: Vec<Look>,
+pub struct Fighter {
+    pub id: String,
+    pub name: String,
+    pub models: Vec<Look>,
     /// The file of the bones and all motions, those of being thrown too.
-    motions: String,
+    pub motions: String,
     scripts: BTreeMap<String, Vec<moves::Step>>,
     /// Metres between the two at each throw.
     gaps: [Option<f32>; 3],
@@ -42,22 +51,33 @@ struct Fighter {
     called: String,
     /// The voice, by kind.
     shouts: BTreeMap<String, Vec<String>>,
+    /// What the scripts let be heard: by event its choices, each of sounds that go together.
+    #[serde(default)]
+    cues: BTreeMap<u32, Vec<Vec<String>>>,
+    #[serde(default)]
+    chi: Effects,
+}
+/// The files of what is seen of the chi attacks, by name.
+#[derive(Default, Deserialize)]
+struct Effects {
+    meshes: BTreeMap<String, String>,
+    pictures: BTreeMap<String, String>,
 }
 #[derive(Deserialize)]
-struct Look {
-    file: String,
+pub struct Look {
+    pub file: String,
     damage: Vec<model::Damage>,
 }
 #[derive(Deserialize)]
-struct Arena {
-    name: String,
-    file: String,
-    picture: String,
-    song: String,
-    middle: [f32; 3],
+pub struct Arena {
+    pub name: String,
+    pub file: String,
+    pub picture: String,
+    pub song: String,
+    pub middle: [f32; 3],
     /// Metres from the middle to where one can walk, and see: all around.
-    walk: Vec<f32>,
-    sight: Vec<f32>,
+    pub walk: Vec<f32>,
+    pub sight: Vec<f32>,
 }
 
 fn read(file: &str) -> Result<Vec<u8>> {
@@ -110,8 +130,7 @@ struct TaoFeng {
 
 impl TaoFeng {
     fn open() -> Result<Self> {
-        let index: Index = serde_json::from_slice(&read("index.json")?)?;
-        ensure!(index.format == 1 && index.fighters.len() > 1 && !index.arenas.is_empty(), "build this pak again");
+        let index = Index::parse(&read("index.json")?)?;
         let mut g = Self {
             index,
             view: view::View::open()?,
@@ -425,6 +444,7 @@ impl Game for App {
         self.run(|g| g.draw(size));
     }
 }
+#[cfg(feature = "game")]
 sdk::game!(App);
 
 #[cfg(test)]
