@@ -348,7 +348,13 @@ impl Data {
         let [ahead, back, _, _, run] = kit.walk;
         let [up, front] = kit.down;
         let [rise, turn] = kit.rise;
-        moves.extend([("Walk", ahead), ("Back", back), ("Run", run), ("Win", kit.win.clone())]);
+        moves.extend([
+            ("Walk", ahead),
+            ("Back", back),
+            ("Run", run),
+            ("Win", kit.win.clone()),
+            ("Intro", kit.intro.clone()),
+        ]);
         // some throw without reaching out first
         let reach =
             GRABS.iter().find_map(|g| moves.get(g).filter(|m: &&Motion| m.ticks() > 0)).context("no grab")?.clone();
@@ -621,6 +627,14 @@ impl Guest {
         self.sing();
         self.settle();
         self.now().ticks() + 60
+    }
+    /// The same before the first round.
+    pub fn enter(&mut self, at: Vec3, forward: Vec3) -> u32 {
+        self.pose(at, forward);
+        (self.act, self.motion) = (Act::Pose, "Intro");
+        self.sing();
+        self.settle();
+        self.now().ticks()
     }
     pub fn reset(&mut self, at: Vec3, other: Vec3) {
         (self.health, self.chi, self.limbs) = (10000, FULL / 2, [0; 2]);
@@ -1793,6 +1807,15 @@ mod tests {
         assert!(end.is_some(), "{who} cannot win");
         (0..200).for_each(|_| step(&mut g, [pad(0); 2]));
         assert!(g[1].view().down, "{who} still stands");
+        let ticks = g[0].enter(Vec3::ZERO, Vec3::Z);
+        let (first, mut moved, mut heard) = (g[0].matrices(), 0., 0);
+        for _ in 0..ticks {
+            step(&mut g, [pad(0); 2]);
+            heard += g[0].calls().len();
+            moved = first.iter().zip(g[0].matrices()).map(|(a, b)| a.w_axis.distance(b.w_axis)).fold(moved, f32::max);
+        }
+        println!("{who} enters in {ticks} ticks with {heard} sounds, moves by {moved:.1}");
+        assert!(ticks > 0 && moved > 0.1, "{who} enters like a statue");
         assert!(g[0].win(Vec3::ZERO, Vec3::Z) > 60);
         (0..30).for_each(|_| step(&mut g, [pad(0); 2]));
     }
